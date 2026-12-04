@@ -138,6 +138,8 @@ int main()
   `std::shared_ptr` member keeps the pointee alive but not unchanged.
 - `MemberwiseCodec`: a member that decodes to another type, such as `std::vector<std::string>`,
   cannot be assigned back and needs a hand-written codec.
+- A decoder must not throw: catch and store a fallback. If one throws, the backend reports it and
+  skips the record, and the record's objects not decoded yet leak, by design.
 - Hand-written codecs, a private default constructor and the exception contract:
   [Recipes](https://quillcpp.readthedocs.io/en/latest/recipes.html#logging-user-defined-types).
 

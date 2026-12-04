@@ -240,7 +240,8 @@ public:
 
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
 
-    size_t const total_size = s_header_size +
+    constexpr size_t header_size = detail::record_prefix_size_v<Args...>;
+    size_t const total_size = header_size +
       detail::compute_encoded_size_and_cache_string_lengths(
                                 thread_context->get_conditional_arg_size_cache(), fmt_args...);
 
@@ -259,7 +260,7 @@ public:
       detail::prefetch_record_for_write(reservation.write_buffer, total_size);
     }
 
-    std::byte* write_buffer = reservation.write_buffer + s_header_size;
+    std::byte* write_buffer = reservation.write_buffer + header_size;
 
     detail::encode(write_buffer, thread_context->get_conditional_arg_size_cache(),
                    static_cast<decltype(fmt_args)&&>(fmt_args)...);
@@ -269,8 +270,9 @@ public:
       "Encoded bytes mismatch in log_statement(): total_size=%zu, actual_encoded=%zu, msg=\"%s\"", total_size,
       static_cast<size_t>(write_buffer - reservation.write_buffer), macro_metadata->message_format());
 
-    _encode_header<true>(reservation.write_buffer, macro_metadata,
-                         reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>));
+    _encode_header<true, detail::framed_record_v<Args...>>(
+      reservation.write_buffer, macro_metadata,
+      reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>), total_size);
 
     // Commit through the cached queue pointer: encoding may alias UnboundedSPSCQueue::_producer,
     // so looking it up again here would otherwise require a pointer reload.
@@ -560,7 +562,8 @@ public:
 
         queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
 
-        size_t const total_size = s_header_size + sizeof(detail::StaticRuntimeMetadata) +
+        constexpr size_t header_size = detail::record_prefix_size_v<Args...>;
+        size_t const total_size = header_size + sizeof(detail::StaticRuntimeMetadata) +
           detail::compute_encoded_size_and_cache_string_lengths(
                                     thread_context->get_conditional_arg_size_cache(), fmt_args...);
 
@@ -578,7 +581,7 @@ public:
           detail::prefetch_record_for_write(reservation.write_buffer, total_size);
         }
 
-        std::byte* write_buffer = reservation.write_buffer + s_header_size;
+        std::byte* write_buffer = reservation.write_buffer + header_size;
 
         detail::encode_static_runtime_metadata(write_buffer, metadata);
 
@@ -591,8 +594,9 @@ public:
           "actual_encoded=%zu, fmt=\"%s\"",
           total_size, static_cast<size_t>(write_buffer - reservation.write_buffer), metadata.fmt);
 
-        _encode_header<true>(reservation.write_buffer, macro_metadata,
-                             reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>));
+        _encode_header<true, detail::framed_record_v<Args...>>(
+          reservation.write_buffer, macro_metadata,
+          reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>), total_size);
 
         // Commit through the cached queue pointer, which also rounds the record up to its alignment
         reservation.bounded_queue->finish_and_commit_write(total_size);
@@ -613,7 +617,8 @@ public:
     uint32_t const fmt_size = detail::clamp_encoded_string_length(detail::safe_strnlen(metadata.fmt) + 1u);
     uint32_t const tags_size = detail::clamp_encoded_string_length(detail::safe_strnlen(tags) + 1u);
 
-    size_t const total_size = s_header_size + fmt_size + (sizeof(void const*) * 2u) + tags_size +
+    constexpr size_t header_size = detail::record_prefix_size_v<Args...>;
+    size_t const total_size = header_size + fmt_size + (sizeof(void const*) * 2u) + tags_size +
       sizeof(line) + sizeof(log_level) +
       detail::compute_encoded_size_and_cache_string_lengths(
                                 thread_context->get_conditional_arg_size_cache(), fmt_args...);
@@ -631,7 +636,7 @@ public:
       detail::prefetch_record_for_write(write_begin, total_size);
     }
 
-    std::byte* write_buffer = write_begin + s_header_size;
+    std::byte* write_buffer = write_begin + header_size;
 
     detail::encode_hybrid_copy_metadata(write_buffer, metadata.fmt, fmt_size, metadata.file,
                                         metadata.function, tags, tags_size, line, log_level);
@@ -644,8 +649,8 @@ public:
                           "actual_encoded=%zu, fmt=\"%s\"",
                           total_size, static_cast<size_t>(write_buffer - write_begin), metadata.fmt);
 
-    _encode_header(write_begin, &s_hybrid_copy_metadata,
-                   reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>));
+    _encode_header<false, detail::framed_record_v<Args...>>(
+      write_begin, &s_hybrid_copy_metadata, reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>), total_size);
 
     queue.finish_and_commit_write(total_size);
     _flush_after_log_statement_if_needed();
@@ -694,7 +699,8 @@ public:
     detail::ThreadContext* const thread_context = _thread_context;
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
 
-    size_t total_size{s_header_size};
+    constexpr size_t header_size = detail::record_prefix_size_v<Args...>;
+    size_t total_size{header_size};
     uint32_t hybrid_fmt_len{0};
     uint32_t hybrid_tags_len{0};
     MacroMetadata::Event const event = macro_metadata->event();
@@ -741,7 +747,7 @@ public:
       detail::prefetch_record_for_write(write_begin, total_size);
     }
 
-    std::byte* write_buffer = write_begin + s_header_size;
+    std::byte* write_buffer = write_begin + header_size;
 
     if (event == MacroMetadata::Event::LogWithRuntimeMetadataHybridCopy)
     {
@@ -768,7 +774,8 @@ public:
                           "total_size=%zu, actual_encoded=%zu, fmt=\"%s\"",
                           total_size, static_cast<size_t>(write_buffer - write_begin), fmt);
 
-    _encode_header(write_begin, macro_metadata, reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>));
+    _encode_header<false, detail::framed_record_v<Args...>>(
+      write_begin, macro_metadata, reinterpret_cast<uintptr_t>(detail::decoder_ptr<Args...>), total_size);
 
     queue.finish_and_commit_write(total_size);
     _flush_after_log_statement_if_needed();
@@ -977,7 +984,7 @@ private:
   static_assert(sizeof(double) == sizeof(uint64_t),
                 "publish_metric stores a double in the uint64_t decoder slot of the header");
 
-  static constexpr size_t s_header_size = 4 * sizeof(uint64_t);
+  static constexpr size_t s_header_size = detail::record_header_size;
 
   /**
    * The metadata of the records of log_statement_macro_free() that refer to a literal format
@@ -1083,10 +1090,11 @@ private:
     detail::ThreadContext* const thread_context = _thread_context;
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
 
+    constexpr size_t header_size = detail::record_prefix_size_v<OriginalArgs...>;
     if (total_size == 0)
     {
       size_t const metadata_size = static_runtime_metadata ? sizeof(detail::StaticRuntimeMetadata) : 0u;
-      total_size = s_header_size + metadata_size +
+      total_size = header_size + metadata_size +
         detail::compute_encoded_size_and_cache_string_lengths(
                      thread_context->get_conditional_arg_size_cache(), fmt_args...);
     }
@@ -1104,7 +1112,7 @@ private:
       detail::prefetch_record_for_write(write_begin, total_size);
     }
 
-    std::byte* write_buffer = write_begin + s_header_size;
+    std::byte* write_buffer = write_begin + header_size;
 
     if (static_runtime_metadata != nullptr)
     {
@@ -1121,8 +1129,8 @@ private:
       total_size, static_cast<size_t>(write_buffer - write_begin),
       static_runtime_metadata ? static_runtime_metadata->fmt : macro_metadata->message_format());
 
-    _encode_header(write_begin, macro_metadata,
-                   reinterpret_cast<uintptr_t>(detail::decoder_ptr<OriginalArgs...>));
+    _encode_header<false, detail::framed_record_v<OriginalArgs...>>(
+      write_begin, macro_metadata, reinterpret_cast<uintptr_t>(detail::decoder_ptr<OriginalArgs...>), total_size);
 
     queue.finish_and_commit_write(total_size);
     _flush_after_log_statement_if_needed(macro_metadata);
@@ -1443,14 +1451,22 @@ private:
   /**
    * Writes the four header words after the arguments, just before the queue commit. Store the
    * decoder (or metric value) before reading the clock so it need not survive a clock call.
+   * A framed record also stores its size after the header, see detail::framed_record_v
    */
-  template <bool RuntimeClockIsTsc = false>
+  template <bool RuntimeClockIsTsc = false, bool Framed = false>
   QUILL_ATTRIBUTE_HOT void _encode_header(std::byte* record, MacroMetadata const* macro_metadata,
-                                          uint64_t decoder) const noexcept
+                                          uint64_t decoder, QUILL_MAYBE_UNUSED size_t record_size = 0) const noexcept
   {
-    uint64_t const metadata = reinterpret_cast<uintptr_t>(macro_metadata);
+    static_assert(alignof(MacroMetadata) > detail::record_size_flag);
+    uint64_t const metadata =
+      reinterpret_cast<uintptr_t>(macro_metadata) | (Framed ? detail::record_size_flag : 0u);
     uint64_t const logger = reinterpret_cast<uintptr_t>(this);
     std::memcpy(record + (3 * sizeof(uint64_t)), &decoder, sizeof(decoder));
+
+    if constexpr (Framed)
+    {
+      std::memcpy(record + s_header_size, &record_size, sizeof(record_size));
+    }
 
     uint64_t const timestamp = _get_timestamp<RuntimeClockIsTsc>();
     std::memcpy(record, &timestamp, sizeof(timestamp));

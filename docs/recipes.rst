@@ -481,13 +481,15 @@ does not run, so it can retain resources. Constructors and destructors used by `
 return normally. ``DirectFormatCodec`` formats during size calculation, so a throwing formatter fails the
 call before anything is queued.
 
-A custom decoder must consume its entire payload without throwing. Records carry no byte length for
-skipping a failed decoder. Catch recoverable errors and supply a fallback value where possible.
+A custom decoder should consume its entire payload without throwing. Catch recoverable errors and supply a
+fallback value where possible.
 
-If a decoder throws (e.g. allocating a ``std::vector`` fails), the backend retries the same record. A top-level
-deferred argument is formatted in place and survives until formatting completes. A deferred element already
-moved out of a ``std::vector``, ``std::optional``, ``std::pair``, ``std::tuple`` or ``std::variant`` has been
-destroyed in the queue. A retry would read that destroyed object.
+If a decoder throws (e.g. allocating a ``std::vector`` fails), the backend reports the exception through
+``BackendOptions::error_notifier`` and skips the record. Objects of the record that were not decoded yet, such
+as a later ``DeferredFormatCodec`` argument, are not destroyed, and what they own leaks. This is by design:
+decoders are not expected to throw, and Quill does not track queued objects to release them. A record with
+only built-in arguments, such as numbers and strings, can only fail to allocate. It stays in the queue and is
+decoded again on the next poll.
 
 No Logging Inside a Codec
 ~~~~~~~~~~~~~~~~~~~~~~~~~

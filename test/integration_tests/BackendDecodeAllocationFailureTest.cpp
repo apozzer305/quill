@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -201,6 +202,24 @@ struct quill::Codec<NumberPayload> : quill::DeferredFormatCodec<NumberPayload>
 {
 };
 
+/** Its decoder always throws, as a custom decoder with a bug could */
+struct DecodeFailure
+{
+};
+
+template <>
+struct quill::Codec<DecodeFailure>
+{
+  static size_t compute_encoded_size(quill::SizeCacheVector&, DecodeFailure) noexcept { return 0; }
+  static void encode(std::byte*&, quill::SizeCacheVector const&, uint32_t&, DecodeFailure) noexcept
+  {
+  }
+  static void decode_and_store_arg(std::byte*&, quill::DynamicFormatArgStore*)
+  {
+    throw std::runtime_error{"decode failed"};
+  }
+};
+
 // This executable replaces global operator new to simulate a single allocation failure
 // without exhausting memory. Other test executables use their normal allocator.
 void* operator new(std::size_t size)
@@ -225,7 +244,7 @@ void operator delete(void* memory, std::size_t) noexcept
 }
 #endif
 
-TEST_CASE("backend_decode_allocation_failure_retries_with_fresh_arguments")
+TEST_CASE("backend_decode_failure_skips_framed_records_and_retries_builtin_ones")
 {
 #if defined(QUILL_NO_EXCEPTIONS) || QUILL_HAS_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
   return;
@@ -285,16 +304,47 @@ TEST_CASE("backend_decode_allocation_failure_retries_with_fresh_arguments")
   CHECK_EQ(sink->messages[0], "from another thread");
   sink->messages.clear();
 
-  // The vector argument allocates while decoding; after the failure the record is decoded again
-  // and must not be formatted with the int left over from the failed attempt
-  std::vector<int> const values{7, 8, 9};
-  LOG_INFO(logger, "id={} values={}", 42, values);
+  // A record of built-in arguments is decoded again after an allocation failure, here to grow the
+  // argument store for more arguments than any earlier record, and must not be formatted with the
+  // arguments left over from the failed attempt
+  LOG_INFO(logger, "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", 1, 2, 3, 4, 5, 6,
+           7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);
   fail_next_allocation = true;
-  worker->poll_one(); // reported as the same bad_alloc, so the notifier suppresses the repeat
+  worker->poll_one();
+  REQUIRE_FALSE(fail_next_allocation);
+  REQUIRE(sink->messages.empty());
   worker->poll();
 
   REQUIRE_EQ(sink->messages.size(), 1u);
-  CHECK_EQ(sink->messages[0], "id=42 values=[7, 8, 9]");
+  CHECK_EQ(sink->messages[0], "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20");
+  sink->messages.clear();
+
+  // The record of a vector, which stores its size, is skipped and reported instead, and the
+  // records around it are written
+  std::vector<int> const values{7, 8, 9};
+  LOG_INFO(logger, "before failure");
+  LOG_INFO(logger, "id={} values={}", 42, values);
+  LOG_INFO(logger, "after failure {}", 43);
+  fail_next_allocation = true;
+  worker->poll();
+
+  REQUIRE_EQ(sink->messages.size(), 2u);
+  CHECK_EQ(sink->messages[0], "before failure");
+  CHECK_EQ(sink->messages[1], "after failure 43");
+  sink->messages.clear();
+
+  // A decoder that always throws does not stop the thread's logging, also with runtime metadata.
+  // The notifier suppresses the repeated error
+  size_t const errors_before_decode_failure = errors;
+  LOG_INFO(logger, "bad {}", DecodeFailure{});
+  LOG_RUNTIME_METADATA_HYBRID(logger, quill::LogLevel::Info, "parse.cpp", 1u, "parse", "", "bad {}",
+                              DecodeFailure{});
+  LOG_INFO(logger, "after decode failure");
+  worker->poll();
+
+  CHECK_EQ(errors, errors_before_decode_failure + 1u);
+  REQUIRE_EQ(sink->messages.size(), 1u);
+  CHECK_EQ(sink->messages[0], "after decode failure");
   sink->messages.clear();
 
   // Give each transit event of the buffer its named arguments, with values that need no allocation
@@ -395,78 +445,54 @@ TEST_CASE("backend_decode_allocation_failure_retries_with_fresh_arguments")
   CHECK_EQ(CopyOnlyPayload::live_count, 0);
   sink->messages.clear();
 
-  // The decoder of the vector throws after the decoder of the CopyOnlyPayload. The record stays
-  // in the queue and is decoded again, so the payload must still be alive there
+  // The decoder of the vector throws after the decoder of the CopyOnlyPayload. The record is
+  // skipped and the payload, already decoded, is destroyed in the queue
   {
     CopyOnlyPayload const payload{std::string(64, 'q')};
     std::vector<int, FailingAllocator<int>> const numbers{1, 2, 3};
     LOG_INFO(logger, "payload {} numbers {}", payload, numbers);
+    LOG_INFO(logger, "after payload");
     fail_next_failing_allocator_allocation = true;
-    worker->poll_one();
-    REQUIRE_FALSE(fail_next_failing_allocator_allocation);
-    REQUIRE(sink->messages.empty());
     worker->poll();
+    REQUIRE_FALSE(fail_next_failing_allocator_allocation);
+    CHECK_EQ(CopyOnlyPayload::live_count, 1);
   }
 
   REQUIRE_EQ(sink->messages.size(), 1u);
-  CHECK_EQ(sink->messages[0], "payload " + std::string(64, 'q') + " numbers [1, 2, 3]");
+  CHECK_EQ(sink->messages[0], "after payload");
   CHECK_EQ(CopyOnlyPayload::live_count, 0);
   sink->messages.clear();
 
-  // A MovablePayload is not moved out of the queue either: the record that is decoded again is
-  // written with the text that was logged
+  // Objects without a formatter of their own are destroyed as well: one that is formatted
+  // through its conversion to std::string, and one that format_as() maps to a number
   {
     std::vector<int, FailingAllocator<int>> const numbers{1, 2, 3};
-    LOG_INFO(logger, "payload {} numbers {}", MovablePayload{std::string(64, 'm')}, numbers);
+    LOG_INFO(logger, "payload {} text {} number {} numbers {}", MovablePayload{std::string(64, 'm')},
+             TextPayload{std::string(64, 't')}, NumberPayload{42}, numbers);
     fail_next_failing_allocator_allocation = true;
-    worker->poll_one();
-    REQUIRE_FALSE(fail_next_failing_allocator_allocation);
-    REQUIRE(sink->messages.empty());
     worker->poll();
+    REQUIRE_FALSE(fail_next_failing_allocator_allocation);
   }
 
-  REQUIRE_EQ(sink->messages.size(), 1u);
-  CHECK_EQ(sink->messages[0], "payload " + std::string(64, 'm') + " numbers [1, 2, 3]");
+  CHECK(sink->messages.empty());
   CHECK_EQ(MovablePayload::live_count, 0);
-  sink->messages.clear();
-
-  // An object without a formatter of its own stays alive in the queue as well: one that is
-  // formatted through its conversion to std::string, and one that format_as() maps to a number
-  {
-    std::vector<int, FailingAllocator<int>> const numbers{1, 2, 3};
-    LOG_INFO(logger, "text {} number {} numbers {}", TextPayload{std::string(64, 't')},
-             NumberPayload{42}, numbers);
-    fail_next_failing_allocator_allocation = true;
-    worker->poll_one();
-    REQUIRE_FALSE(fail_next_failing_allocator_allocation);
-    REQUIRE(sink->messages.empty());
-    CHECK_EQ(TextPayload::live_count, 1);
-    CHECK_EQ(NumberPayload::live_count, 1);
-    worker->poll();
-  }
-
-  REQUIRE_EQ(sink->messages.size(), 1u);
-  CHECK_EQ(sink->messages[0], "text " + std::string(64, 't') + " number 42 numbers [1, 2, 3]");
   CHECK_EQ(TextPayload::live_count, 0);
   CHECK_EQ(NumberPayload::live_count, 0);
-  sink->messages.clear();
   sink->mdcs.clear();
 
-  // The value of an MDC field is formatted from the queue as well. Keeping the field allocates
-  // after the arguments were decoded; when that fails the request stays in the queue and is
-  // decoded again, and the field must get the value that was set
+  // Keeping an MDC field allocates after its value was decoded. When that fails the request is
+  // skipped, and the payload is destroyed
   logger->set_mdc("payload", MovablePayload{"mdc value"});
   fail_allocation_after_payload_format = true;
-  worker->poll_one();
+  worker->poll();
   REQUIRE_FALSE(fail_allocation_after_payload_format);
   REQUIRE_FALSE(fail_next_allocation);
-  worker->poll();
 
   LOG_INFO(logger, "with mdc");
   worker->poll();
 
   REQUIRE_EQ(sink->mdcs.size(), 1u);
-  CHECK_NE(sink->mdcs[0].find("payload: mdc value"), std::string::npos);
+  CHECK_EQ(sink->mdcs[0].find("payload: mdc value"), std::string::npos);
   CHECK_EQ(MovablePayload::live_count, 0);
 
   worker->shutdown();

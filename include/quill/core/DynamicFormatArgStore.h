@@ -135,8 +135,7 @@ public:
 
   /**
    * Leaves the destruction of an object to clear(). The decoder of an argument that lives in the
-   * frontend queue calls this instead of destroying the object, because the backend decodes a
-   * record again when the decoder of a later argument throws.
+   * frontend queue calls this instead of destroying the object, which is formatted where it is.
    */
   template <typename T>
   void defer_destruction(T* object)
@@ -154,7 +153,7 @@ public:
   {
     if constexpr (std::is_convertible_v<T*, std::string const*>)
     {
-      // Copy the string base so it remains available if decoding the record has to be retried.
+      // Copy the string base, leaving the queued object as it was logged until clear() destroys it
       _push_back<true>(object);
     }
     else

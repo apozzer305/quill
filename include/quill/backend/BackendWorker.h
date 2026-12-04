@@ -1025,9 +1025,23 @@ private:
         break;
       }
 
-      std::byte const* const read_begin = read_pos;
+      std::byte* const read_begin = read_pos;
+      bool consumed{false};
 
-      if (!_populate_transit_event_from_frontend_queue(read_pos, thread_context, ts_now, steady_ts_now, head_deferred))
+      QUILL_TRY
+      {
+        consumed = _populate_transit_event_from_frontend_queue(read_pos, thread_context, ts_now,
+                                                               steady_ts_now, head_deferred);
+      }
+#if !defined(QUILL_NO_EXCEPTIONS)
+      QUILL_CATCH_ALL()
+      {
+        read_pos = _skip_failed_record(read_begin);
+        consumed = true;
+      }
+#endif
+
+      if (!consumed)
       {
         // If _get_transit_event_from_queue returns false, stop reading
         break;
@@ -1114,6 +1128,32 @@ private:
     return word;
   }
 
+#if !defined(QUILL_NO_EXCEPTIONS)
+  /**
+   * Called while the exception of a failed decode is handled. Reports the error and skips the
+   * record if it stores its size, see detail::framed_record_v. Otherwise the record has only
+   * built-in arguments, which fail only to allocate: the exception is rethrown and the record
+   * is decoded again on the next poll
+   * @return the end of the skipped record
+   */
+  QUILL_ATTRIBUTE_COLD QUILL_NOINLINE std::byte* _skip_failed_record(std::byte* record)
+  {
+    if ((_load_header_word(record, 1) & record_size_flag) == 0)
+    {
+      throw;
+    }
+
+    size_t record_size;
+    std::memcpy(&record_size, record + header_size, sizeof(record_size));
+
+    QUILL_TRY { throw; }
+    QUILL_CATCH(std::exception const& e) { _notify_error(e.what()); }
+    QUILL_CATCH_ALL() { _notify_error(std::string{"Caught unhandled exception."}); }
+
+    return record + record_size;
+  }
+#endif
+
   /***/
   QUILL_ATTRIBUTE_HOT bool _populate_transit_event_from_frontend_queue(std::byte*& read_pos,
                                                                        ThreadContext* thread_context,
@@ -1124,15 +1164,14 @@ private:
                  "transit_event_buffer is nullptr in "
                  "BackendWorker::_populate_transit_event_from_frontend_queue()");
 
-    // Clear the decoded arguments on every exit. If decoding throws, the record stays in the
-    // queue and is decoded again on the next poll, which must not append to stale arguments,
-    // and must find the objects that a DeferredFormatCodec formats in the queue alive.
+    // Clear the decoded arguments on every exit, also destroying the objects that a
+    // DeferredFormatCodec formats in the queue. A record that throws is either skipped, or has
+    // only built-in arguments and is decoded again on the next poll from fresh arguments.
     struct FormatArgsStoreClearer
     {
-      ~FormatArgsStoreClearer() { store.clear(destroy_queued_objects); }
+      ~FormatArgsStoreClearer() { store.clear(true); }
       DynamicFormatArgStore& store;
-      bool destroy_queued_objects;
-    } format_args_store_clearer{_format_args_store, false};
+    } format_args_store_clearer{_format_args_store};
 
     // Allocate a new TransitEvent or use an existing one to store the message from the queue
     TransitEvent* transit_event{nullptr};
@@ -1168,11 +1207,12 @@ private:
     // made GCC reload the middle words from the stack with one wider load, which stalls on store
     // forwarding.
     std::byte const* const header = read_pos;
-    read_pos += header_size;
+    uint64_t const metadata_word = _load_header_word(header, 1);
+    read_pos += header_size + ((metadata_word & record_size_flag) ? sizeof(size_t) : 0u);
 
     transit_event->timestamp = _load_header_word(header, 0);
-    transit_event->macro_metadata =
-      reinterpret_cast<MacroMetadata const*>(static_cast<uintptr_t>(_load_header_word(header, 1)));
+    transit_event->macro_metadata = reinterpret_cast<MacroMetadata const*>(
+      static_cast<uintptr_t>(metadata_word & ~uint64_t{record_size_flag}));
     transit_event->logger_base =
       reinterpret_cast<LoggerBase*>(static_cast<uintptr_t>(_load_header_word(header, 2)));
 
@@ -1441,9 +1481,6 @@ private:
       // commit this transit event
       thread_context->_transit_event_buffer->push_back();
     }
-
-    // The record is consumed and is not decoded again
-    format_args_store_clearer.destroy_queued_objects = true;
 
     return true;
   }
@@ -3426,7 +3463,7 @@ private:
   friend class quill::ManualBackendWorker;
 
   /** Every queue record starts with four 64-bit words, see LoggerImpl::_encode_header() */
-  static constexpr size_t header_size{4 * sizeof(uint64_t)};
+  static constexpr size_t header_size{record_header_size};
 
   std::unique_ptr<RdtscClock> _rdtsc_clock_owner;
   std::unique_ptr<BackendWorkerLock> _backend_worker_lock;

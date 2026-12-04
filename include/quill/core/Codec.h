@@ -265,8 +265,10 @@ QUILL_BEGIN_EXPORT
  *   - compute_encoded_size() may throw safely because it runs before queue reservation.
  *   - encode() must not throw. A failed record is not committed and does not block the queue, but
  *     an earlier non-trivial DeferredFormatCodec argument in that record is not destroyed.
- *   - decode_arg() and decode_and_store_arg() must consume their payload without throwing. Queue
- *     records have no byte length, so the backend cannot skip a decoder-poisoned record.
+ *   - decode_arg() and decode_and_store_arg() should not throw. If one does, the backend reports
+ *     the error through BackendOptions::error_notifier and skips the record. The objects of the
+ *     record that were not decoded yet, such as DeferredFormatCodec arguments, are not destroyed
+ *     and leak. This is by design and is not handled.
  *
  * DeferredFormatCodec therefore requires non-throwing selected constructors/destructors.
  * DirectFormatCodec formats while computing the size, so its formatter may throw. Custom decoders
@@ -277,6 +279,9 @@ QUILL_BEGIN_EXPORT
 template <typename Arg, typename = void>
 struct Codec
 {
+  /** Marks the built-in codec, see detail::framed_record_v */
+  using quill_builtin_codec = Arg;
+
   /***/
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT static size_t compute_encoded_size(QUILL_MAYBE_UNUSED SizeCacheVector& conditional_arg_size_cache,
                                                                          QUILL_MAYBE_UNUSED Arg const& arg)
@@ -475,6 +480,8 @@ struct Codec
 template <>
 struct Codec<detail::BinaryBuffers> : Codec<std::string_view>
 {
+  using quill_builtin_codec = detail::BinaryBuffers;
+
   /***/
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT static size_t compute_encoded_size(SizeCacheVector& /* conditional_arg_size_cache */,
                                                                          detail::BinaryBuffers const& arg) noexcept
@@ -594,6 +601,38 @@ template <typename T>
 inline constexpr bool may_use_size_cache_v =
   !(std::is_arithmetic_v<T> || std::is_same_v<T, void const*> || std::is_same_v<T, void*> ||
     is_std_string<T>::value || std::is_same_v<T, std::string_view>);
+
+/** Every queue record starts with four 64-bit words, see LoggerImpl::_encode_header() */
+inline constexpr size_t record_header_size{4 * sizeof(uint64_t)};
+
+/** Set in the metadata word of the header of a record that stores its size after the header */
+inline constexpr uintptr_t record_size_flag{1};
+
+template <typename T, typename = void>
+inline constexpr bool builtin_codec_v = false;
+
+/** A codec derived from a built-in one is not built-in: its decoder is the user's */
+template <typename T>
+inline constexpr bool builtin_codec_v<T, std::void_t<typename Codec<T>::quill_builtin_codec>> =
+  std::is_same_v<T, typename Codec<T>::quill_builtin_codec>;
+
+/**
+ * True when a record of these arguments stores its size after the header, so that the backend can
+ * skip the record when its decoder throws. The decoders of built-in types throw only when an
+ * allocation fails, and the backend decodes such a record again on its next poll.
+ */
+#if defined(QUILL_NO_EXCEPTIONS)
+template <typename... Args>
+inline constexpr bool framed_record_v = false;
+#else
+template <typename... Args>
+inline constexpr bool framed_record_v = !(builtin_codec_v<remove_cvref_t<Args>> && ...);
+#endif
+
+/** The bytes before the encoded arguments of a record, without any runtime metadata */
+template <typename... Args>
+inline constexpr size_t record_prefix_size_v =
+  record_header_size + (framed_record_v<Args...> ? sizeof(size_t) : 0u);
 
 /**
  * @brief Calculates the total size required to encode the provided arguments

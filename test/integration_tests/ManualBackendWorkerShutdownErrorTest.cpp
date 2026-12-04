@@ -64,7 +64,6 @@ TEST_CASE("manual_backend_worker_shutdown_error")
   REQUIRE_FALSE(detail::LoggerBase::is_current_thread_backend_thread());
   REQUIRE_EQ(Backend::get_thread_id(), 0);
 
-  // The record that cannot be decoded stays queued
   logger->flush_log();
   Frontend::remove_logger_blocking(logger);
 #endif
