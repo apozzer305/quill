@@ -629,4 +629,38 @@ TEST_CASE("json_sinks_construct_as_before_json_sink_config")
   quill::testing::remove_file("json_sinks_construct_as_before_json_sink_config_rotating.log");
 }
 
+TEST_CASE("json_positional_rate_limit_keeps_embedded_nul")
+{
+  quill::fs::path const filename = "json_positional_rate_limit_keeps_embedded_nul.log";
+  quill::MacroMetadata const metadata{
+    "file.cpp:1", "function", "payload={}", nullptr, quill::LogLevel::Info, quill::MacroMetadata::Event::Log, true};
+  quill::FileSinkConfig config;
+  config.set_open_mode('w');
+
+  auto const write_line = [&](quill::JsonFileSink& sink)
+  {
+    quill::LogRecord record{};
+    record.log_metadata = &metadata;
+    record.log_level = quill::LogLevel::Info;
+    record.log_message = std::string_view{"payload=A\0B (2x)", 16};
+    sink.write_log(record);
+    sink.flush_sink(quill::SinkFlushReason::Explicit);
+  };
+
+  {
+    quill::JsonFileSink sink{filename, config};
+    write_line(sink);
+  }
+  CHECK(quill::testing::file_contains(quill::testing::file_contents(filename),
+                                      R"json("message":"payload=A\u0000B (2x)")json"));
+
+  {
+    quill::JsonFileSink sink{filename, config, quill::JsonSinkConfig{}};
+    write_line(sink);
+  }
+  CHECK(quill::testing::file_contains(quill::testing::file_contents(filename),
+                                      R"json("message":"payload=A\u0000B (2x)")json"));
+  quill::testing::remove_file(filename);
+}
+
 TEST_SUITE_END();

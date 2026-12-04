@@ -171,6 +171,8 @@
   when its configured symlink is retargeted.
 - `FileSinkConfig::set_minimum_fsync_interval()` honors very large intervals without syncing on
   every periodic flush.
+- `JsonFileSink` and `JsonConsoleSink` preserve embedded NUL bytes and the occurrence count in
+  rate-limited positional messages when the backend's printable-character check is disabled.
 - A `MemberwiseCodec` type with a valueless `std::variant` member that cannot be copied no longer
   stops the backend from writing that thread's records. The formatter sees the member with the value
   the type's default constructor gives it.
