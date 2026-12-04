@@ -6,6 +6,8 @@
 #include "quill/LogMacros.h"
 #include "quill/sinks/FileSink.h"
 
+#include "quill/std/Tuple.h"
+#include "quill/std/Vector.h"
 #include "quill/std/WideString.h"
 
 #include <cstdio>
@@ -55,6 +57,8 @@ TEST_CASE("wide_string_logging")
     wchar_t const* null_c_style_string = nullptr;
     wchar_t* mutable_null_c_style_string = nullptr;
 
+    std::vector<std::tuple<std::wstring>> nested{{L"wide tuple"}};
+    LOG_INFO(logger, "nested {}", nested);
     LOG_INFO(logger, "s [{}]", s);
     LOG_INFO(logger, "ws [{}]", ws);
     LOG_INFO(logger, "empty_s [{}]", empty_s);
@@ -99,7 +103,8 @@ TEST_CASE("wide_string_logging")
 
   // Read file and check
   std::vector<std::string> const file_contents = quill::testing::file_contents(filename);
-  REQUIRE_EQ(file_contents.size(), number_of_messages + 12);
+  REQUIRE_EQ(file_contents.size(), number_of_messages + 13);
+  REQUIRE(quill::testing::file_contains(file_contents, "nested [(\"wide tuple\")]"));
 
   REQUIRE(quill::testing::file_contains(
     file_contents, std::string{"LOG_INFO      " + logger_name + "       s [adipiscing]"}));

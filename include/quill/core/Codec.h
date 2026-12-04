@@ -19,6 +19,9 @@
   #include <string>
   #include <string_view>
   #include <type_traits>
+  #if defined(_WIN32)
+    #include <utility>
+  #endif
 #endif
 
 QUILL_BEGIN_NAMESPACE
@@ -534,6 +537,16 @@ constexpr bool is_wide_string_v =
   false;
 #endif
 
+#if defined(_WIN32)
+/** True for a codec whose decode_arg_for_format() decodes a value with wide strings as UTF-8 */
+template <typename T, typename = void>
+inline constexpr bool has_nested_format_decoder_v = false;
+
+template <typename T>
+inline constexpr bool has_nested_format_decoder_v<
+  T, std::void_t<decltype(Codec<T>::decode_arg_for_format(std::declval<std::byte*&>()))>> = true;
+#endif
+
 /**
  * Decodes one element of a container or wrapper type for formatting, e.g. a std::vector element,
  * a std::pair member or the value of a std::optional. Used by the codecs in quill/std/.
@@ -541,7 +554,8 @@ constexpr bool is_wide_string_v =
  * Codec<T>::decode_arg() returns the decoded value as encoded, e.g. std::wstring_view for a
  * std::wstring, so that decode_members() can assign it back to a member of type T. A container
  * of such values is formatted with a narrow format string, which cannot format wide strings, so
- * on Windows this converts wide strings to UTF-8 std::string. Every other type is forwarded to
+ * on Windows this converts wide strings to UTF-8 std::string, and decodes a type with wide string
+ * elements, e.g. a std::tuple, with its decode_arg_for_format(). Every other type is forwarded to
  * Codec<T>::decode_arg() unchanged, including a reference it returns.
  */
 template <typename T>
@@ -551,6 +565,10 @@ QUILL_NODISCARD decltype(auto) decode_element(std::byte*& buffer)
   if constexpr (is_wide_string_v<T>)
   {
     return utf8_encode(Codec<T>::decode_arg(buffer));
+  }
+  else if constexpr (has_nested_format_decoder_v<T>)
+  {
+    return Codec<T>::decode_arg_for_format(buffer);
   }
   else
 #endif

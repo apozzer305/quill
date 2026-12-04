@@ -107,6 +107,11 @@ public:
     return decode_arg_impl(buffer, std::index_sequence_for<Types...>{});
   }
 
+  static auto decode_arg_for_format(std::byte*& buffer)
+  {
+    return decode_formatted_tuple(buffer, std::index_sequence_for<Types...>{});
+  }
+
   static void decode_and_store_arg(std::byte*& buffer, DynamicFormatArgStore* args_store)
   {
     // Validate the object actually passed to fmt. Checking each element separately is too strict:
@@ -119,12 +124,12 @@ public:
 
     if constexpr (std::conjunction_v<std::is_move_constructible<decltype(detail::decode_element<detail::remove_cvref_t<Types>>(buffer))>...>)
     {
-      auto arg = decode_formatted_tuple(buffer, std::index_sequence_for<Types...>{});
+      auto arg = decode_arg_for_format(buffer);
       args_store->push_back(std::move(arg));
     }
     else
     {
-      auto const arg = decode_formatted_tuple(buffer, std::index_sequence_for<Types...>{});
+      auto const arg = decode_arg_for_format(buffer);
       args_store->push_back(arg);
     }
   }
