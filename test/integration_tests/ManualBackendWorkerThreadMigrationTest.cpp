@@ -27,6 +27,11 @@ TEST_CASE("manual_backend_worker_allows_serialized_thread_migration")
 
   REQUIRE_EQ(Backend::get_thread_id(), 0u);
 
+  Backend::stop();
+#if !defined(QUILL_NO_EXCEPTIONS)
+  CHECK_THROWS_AS(Backend::acquire_manual_backend_worker(), QuillError);
+#endif
+
   auto file_sink = Frontend::create_or_get_sink<FileSink>(
     filename,
     []()
