@@ -325,11 +325,11 @@ public:
       return;
     }
 
-    _rotate_before_write(record.log_timestamp,
-                         [this, &record]() { return this->estimate_write_size(record); });
-
-    // write to file
-    base_type::write_log(record);
+    if (_rotate_before_write(record.log_timestamp,
+                             [this, &record]() { return this->estimate_write_size(record); }))
+    {
+      base_type::write_log(record);
+    }
   }
 
   /**
@@ -346,11 +346,11 @@ public:
 
     // A record without bytes still goes through the time and size checks:
     // FileEventNotifier::before_write can turn it into some
-    _rotate_before_write(record.timestamp,
-                         [this, &record]() { return base_type::binary_write_size(record); });
-
-    // write to file
-    base_type::write_binary(record);
+    if (_rotate_before_write(record.timestamp,
+                             [this, &record]() { return base_type::binary_write_size(record); }))
+    {
+      base_type::write_binary(record);
+    }
   }
 
 protected:
@@ -431,9 +431,11 @@ private:
    * @param record_timestamp_ns the timestamp of the record
    * @param estimate_write_size returns the size of the record in the file. Only called when size
    * rotation is configured, as estimating it can be expensive
+   * @return whether the file is open for the write
    */
   template <typename TEstimateWriteSize>
-  QUILL_ATTRIBUTE_HOT void _rotate_before_write(uint64_t record_timestamp_ns, TEstimateWriteSize estimate_write_size)
+  QUILL_NODISCARD QUILL_ATTRIBUTE_HOT bool _rotate_before_write(uint64_t record_timestamp_ns,
+                                                                TEstimateWriteSize estimate_write_size)
   {
     if (QUILL_UNLIKELY(!this->is_open()))
     {
@@ -441,6 +443,10 @@ private:
       // _rotate_files(), rather than only when a record reaches a rotation threshold: records
       // written to the closed file are lost and never count towards it.
       _rotate_files(record_timestamp_ns);
+      if (!this->is_open())
+      {
+        return false;
+      }
     }
 
     bool time_rotation = false;
@@ -469,6 +475,13 @@ private:
 #endif
     }
 
+    if (QUILL_UNLIKELY(!this->is_open()))
+    {
+      // The rotation already attempted to reopen the file. Let a later write retry it.
+      base_type::discard_write_estimate();
+      return false;
+    }
+
     if (QUILL_UNLIKELY(!_holds_records(this->_file_size)))
     {
       // The file holds no records yet, so name its backup after this record, as rotation does for
@@ -476,6 +489,7 @@ private:
       // record can arrive days later.
       _open_file_timestamp = record_timestamp_ns;
     }
+    return true;
   }
 
   /***/
@@ -522,6 +536,12 @@ private:
 
     if (!this->is_open())
     {
+      if (this->_has_pending_replacement())
+      {
+        (void)this->_try_reopen_before_write();
+        return false;
+      }
+
       // A previous rotation left the sink without an open file (e.g. the disk was full when
       // reopen was attempted). Try to recover by reopening before doing anything else, so we
       // do not flush/fsync a null handle and re-enter this path again on the next write.

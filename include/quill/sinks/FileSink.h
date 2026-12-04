@@ -690,7 +690,7 @@ public:
     _flush_failed = false;
     _sync_failed = false;
 
-    if (_write_occurred && !is_open())
+    if (_recovering_replacement && !is_open())
     {
       _reopen_file();
     }
@@ -755,7 +755,7 @@ public:
 
   QUILL_ATTRIBUTE_HOT void write_log(LogRecord const& record) override
   {
-    if (QUILL_UNLIKELY(!is_open()))
+    if (QUILL_UNLIKELY(!is_open()) && !_try_reopen_before_write())
     {
       return;
     }
@@ -781,7 +781,7 @@ public:
    */
   QUILL_ATTRIBUTE_HOT void write_binary(BinaryRecord const& record) override
   {
-    if (QUILL_UNLIKELY(!is_open()))
+    if (QUILL_UNLIKELY(!is_open()) && !_try_reopen_before_write())
     {
       return;
     }
@@ -910,7 +910,7 @@ protected:
   void _replace_removed_file()
   {
     // Keep recovery pending even when a close callback throws after closing the handle.
-    _write_occurred = true;
+    _recovering_replacement = true;
     bool const unlinked = _is_open_file_unlinked();
     close_file();
     _reopen_file();
@@ -939,6 +939,24 @@ protected:
     fs::file_status const status = fs::status(_opened_target, ec);
     return fs::is_regular_file(status) || (status.type() == fs::file_type::not_found);
 #endif
+  }
+
+  QUILL_NODISCARD bool _has_pending_replacement() const noexcept { return _recovering_replacement; }
+
+  QUILL_ATTRIBUTE_COLD QUILL_NOINLINE bool _try_reopen_before_write()
+  {
+    if (!_recovering_replacement)
+    {
+      return false;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    if (now >= _next_replacement_attempt)
+    {
+      _next_replacement_attempt = now + std::chrono::seconds{1};
+      _reopen_file();
+    }
+    return is_open();
   }
 
   void _reopen_file()
@@ -1045,6 +1063,8 @@ private:
       _opened_target = std::move(opened_target);
     }
     _opened_file() = opened_file_guard.release();
+    _recovering_replacement = false;
+    _next_replacement_attempt = {};
     _set_initial_file_size(initial_file_size);
     return true;
   }
@@ -1116,7 +1136,9 @@ protected:
     // Before the first fsync there is no interval to wait for. Measuring from the clock's epoch
     // would defer the first fsync whenever the system has been up for less than the interval
     bool const fsynced_before = (_last_fsync_timestamp != std::chrono::steady_clock::time_point{});
-    return fsynced_before && ((now - _last_fsync_timestamp) < _config.minimum_fsync_interval());
+    return fsynced_before &&
+      (std::chrono::duration_cast<std::chrono::milliseconds>(now - _last_fsync_timestamp) <
+       _config.minimum_fsync_interval());
   }
 
   /** @return the number of bytes that write_binary() writes for the record, with its frame */
@@ -2082,6 +2104,8 @@ protected:
 
 private:
   fs::path _opened_target;
+  std::chrono::steady_clock::time_point _next_replacement_attempt{};
+  bool _recovering_replacement{false};
 
 protected:
   FileSinkConfig _config;

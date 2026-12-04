@@ -6864,6 +6864,50 @@ TEST_CASE("rotating_json_file_sink_ignores_binary_records")
 }
 
 /***/
+TEST_CASE("rotating_sink_retries_only_the_original_external_target")
+{
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  fs::path const directory{"rotating_sink_retries_only_the_original_external_target"};
+  fs::path const original = directory / "original.log";
+  fs::path const other = directory / "other.log";
+  fs::path const alias = directory / "current.log";
+  REQUIRE(fs::create_directory(directory));
+  testing::create_file(other, "other target\n");
+  fs::create_symlink(original.filename(), alias);
+
+  {
+    RotatingFileSinkConfig config;
+    config.set_open_mode('a');
+    RotatingFileSink sink{alias, config};
+
+    write_log_statement(sink, 1, "before replacement\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+
+    REQUIRE(fs::remove(alias));
+    fs::create_symlink(other.filename(), alias);
+    REQUIRE(fs::remove(original));
+
+    write_log_statement(sink, 2, "unlinked\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    write_log_statement(sink, 3, "wrong target\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    CHECK_EQ(read_file_bytes(other), "other target\n");
+
+    REQUIRE(fs::remove(alias));
+    fs::create_symlink(original.filename(), alias);
+    sink.flush_sink(SinkFlushReason::Explicit);
+    write_log_statement(sink, 4, "recovered\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    CHECK_EQ(read_file_bytes(original), "recovered\n");
+  }
+
+  fs::remove_all(directory);
+#endif
+}
+
+/***/
 TEST_CASE("write_binary_passes_a_record_without_bytes_to_before_write")
 {
   fs::path const filename = "write_binary_passes_a_record_without_bytes_to_before_write.bin";

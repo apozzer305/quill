@@ -165,6 +165,12 @@
 - If the decoder of a container, `DeferredFormatCodec` or custom `Codec` argument throws, the backend
   reports it through `BackendOptions::error_notifier` and skips that record, instead of decoding it
   again on every poll and stopping that thread's logging.
+- A `FileSink` whose external reopen failed retries during writes, so a busy backend can resume
+  logging when the original destination becomes available.
+- A `RotatingFileSink` recovering from an unlinked file remains attached to the original target
+  when its configured symlink is retargeted.
+- `FileSinkConfig::set_minimum_fsync_interval()` honors very large intervals without syncing on
+  every periodic flush.
 - A `MemberwiseCodec` type with a valueless `std::variant` member that cannot be copied no longer
   stops the backend from writing that thread's records. The formatter sees the member with the value
   the type's default constructor gives it.
