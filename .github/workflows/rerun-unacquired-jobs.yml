@@ -1,0 +1,60 @@
+name: Rerun jobs that found no runner
+
+# GitHub cancels a job that no hosted runner picks up, most often on the macOS and ARM64 runners,
+# with "The job was not acquired by Runner of type hosted even after multiple attempts". No setting
+# makes it wait longer, so rerun such a run's failed jobs, up to two more attempts. A run that also
+# has a job that failed for another reason is left alone.
+on:
+  workflow_run:
+    workflows: [ Coverage, macOS, Ubuntu, Windows ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      EVENT: ${{ github.event.workflow_run.event }}
+
+    steps:
+      - name: Rerun the jobs that found no runner
+        run: |
+          # A newer run of the branch replaces this one, and a rerun would cancel it
+          latest=$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+                     -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+          if [[ "$latest" != "$RUN_ID" ]]; then
+            echo "Run $latest replaces this run"
+            exit 0
+          fi
+
+          unacquired=0
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" \
+                   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")
+                         | "\(.id) \(.conclusion) \(.name)"')
+
+          while read -r id conclusion name; do
+            [[ -n "$id" ]] || continue
+
+            if gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' \
+                 | grep -q 'not acquired by Runner'; then
+              echo "No runner: $name"
+              unacquired=$((unacquired + 1))
+            elif [[ "$conclusion" == "failure" ]]; then
+              echo "Failed: $name, not rerunning"
+              exit 0
+            fi
+          done <<< "$jobs"
+
+          if (( unacquired > 0 )); then
+            gh run rerun "$RUN_ID" --failed
+          fi
